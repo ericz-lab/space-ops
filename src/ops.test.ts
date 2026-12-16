@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "./store.ts";
 import { assertionsResult, field, validateRule } from "./rules.ts";
-import { backupConfigured, backupSample, declaredNoop, httpProbe, readJson, repeatedSkip, taskSample, withRecoveryEvidence, type Task } from "./probes.ts";
+import { backupConfigured, backupSample, declaredNoop, httpProbe, readJson, repeatedSkip, taskSample, withRecoveryEvidence, type CpuTicks, type Task } from "./probes.ts";
 import { Engine, asleepReason, peerDown, renames, tunnelClosed } from "./engine.ts";
 import { api, widget } from "./api.ts";
 import { BACKUP_UNCONFIGURED, DEFAULT_SETTINGS, type DeclaredCheck, type PeerView, type Sample, type Snapshot } from "./types.ts";
@@ -17,6 +17,9 @@ function store(){const s=new Store(":memory:");stores.push(s);return s;}
 const sample:Sample={id:"one",name:"API",app:"example",kind:"http",coverage:"assertion",verdict:"fail",code:"failed",detail:"Wrong output"};
 const at=Date.parse("2026-10-01T10:00:00Z");
 const mockFetch=(fn:(url:string)=>unknown):typeof fetch=>((async(input:RequestInfo|URL)=>Response.json(fn(String(input)))) as typeof fetch);
+// The engine's config here: a fixed host reading (disk and memory at half, no CPU until a second sample), so a full disk or a busy machine running the tests opens no incident of its own.
+const fixedHost=async(dir:string,_prev:CpuTicks|null,_settleMs=0,now=Date.now())=>({resources:{sampledAt:new Date(now).toISOString(),load:{one:0.5,five:0.5,fifteen:0.5},memory:{totalBytes:8e9,availableBytes:4e9,usedBytes:4e9,percent:50,source:"kernel" as const},disk:{totalBytes:1e11,usedBytes:5e10,percent:50,path:dir}},ticks:{idle:0,total:0,at:now}});
+const local={api:"http://space.test",machine:"local",dataDir:"/tmp",retentionDays:30,readHost:fixedHost};
 const outbox=(s:Store)=>(s.db.query("SELECT id,body FROM outbox ORDER BY rowid").all() as {id:string;body:string}[]).map(r=>({id:r.id,...JSON.parse(r.body) as {level:string;title:string}}));
 
 describe("Incident lifecycle",()=>{
@@ -145,7 +148,7 @@ describe("Task semantics",()=>{
   });
 });
 describe("Collector and API",()=>{
-  function engine(s:Store,f=mockFetch(url=>url.endsWith("services")?{services:[]}:url.endsWith("tasks")?{tasks:[]}:{peers:[]})){return new Engine(s,{api:"http://space.test",machine:"local",dataDir:"/tmp",retentionDays:30},f);}
+  function engine(s:Store,f=mockFetch(url=>url.endsWith("services")?{services:[]}:url.endsWith("tasks")?{tasks:[]}:{peers:[]})){return new Engine(s,local,f);}
   test("source loss changes discovered checks to unknown",async()=>{
     const s=store();let online=true;
     const e=engine(s,mockFetch(url=>{if(!online)throw new Error("offline");return url.endsWith("services")?{services:[{app:"app",title:"App",status:"active",health:"ok"}]}:url.endsWith("tasks")?{tasks:[]}:{peers:[]};}));
@@ -216,6 +219,9 @@ describe("Collector and API",()=>{
       expect(asleepReason(gone,"http")).toBeUndefined();expect(asleepReason(gone)).toBeUndefined();
     }
     expect(asleepReason("tunnel not connected (Cloudflare 1033)","connection")).toBe("tunnel not connected (Cloudflare 1033)");
+    // The newer core words an offline remote with when it was last heard; a counterpart's refused token says the other Space is offline.
+    expect(asleepReason("counterpart read failed (HTTP 502: remote Space is offline; last heard 2026-12-15T10:00:00Z)","connection")).toBe("counterpart read failed (HTTP 502: remote Space is offline; last heard 2026-12-15T10:00:00Z) over the connection");
+    expect(asleepReason("no service token (HTTP 502: the other Space is offline)")).toBe("no service token (HTTP 502: the other Space is offline)");
     expect(peerDown("request aborted",last,policy,null,now,"connection")).toEqual({code:"peer_asleep",severity:"info",detail:"Peer collector is unavailable: request aborted over the connection; last snapshot 2026-10-01T09:00Z; this peer may sleep, so it is info for up to 24 h"});
     expect(peerDown("remote Space is offline",last,policy,null,now,"connection")).toMatchObject({code:"peer_asleep",severity:"info"});
     // Past its sleep hours: a warning again.
@@ -442,7 +448,7 @@ describe("One-off errors",()=>{
   });
   test("absent resources lose their one-off state",async()=>{
     const s=store();s.observe({...taskSample(task,DEFAULT_SETTINGS,at),id:"task:gone"},at);
-    await new Engine(s,{api:"http://space.test",machine:"local",dataDir:"/tmp",retentionDays:30},mockFetch(url=>url.endsWith("services")?{services:[]}:url.endsWith("tasks")?{tasks:[]}:{peers:[]})).scan();
+    await new Engine(s,local,mockFetch(url=>url.endsWith("services")?{services:[]}:url.endsWith("tasks")?{tasks:[]}:{peers:[]})).scan();
     // The task list answered without it: the check is retired, so no one-off state can linger.
     expect(s.get<CheckLike>("check","task:gone")).toBeNull();
   });
@@ -469,7 +475,7 @@ describe("One-off errors",()=>{
 
 describe("Scan cadence",()=>{
   test("defaults to five minutes, is validated and stretches the expiry lease",async()=>{
-    const s=store(),e=new Engine(s,{api:"http://space.test",machine:"local",dataDir:"/tmp",retentionDays:30}),handler=api(e);
+    const s=store(),e=new Engine(s,local),handler=api(e);
     expect(e.intervalMs()).toBe(300_000);expect(e.leaseMs()).toBe(1_200_000);
     const put=(body:unknown)=>handler(new Request("http://ops.test/api/settings",{method:"PUT",headers:{"content-type":"application/json",origin:"http://ops.test"},body:JSON.stringify(body)}));
     expect((await put({scanMinutes:0})).status).toBe(400);
@@ -481,7 +487,7 @@ describe("Scan cadence",()=>{
   });
   test("a short rule interval expires on the scan cadence",async()=>{
     const s=store();s.put("rule","r",validateRule({name:"API",url:"http://example.test/ok",intervalMs:60_000},"r"));
-    await new Engine(s,{api:"http://space.test",machine:"local",dataDir:"/tmp",retentionDays:30},mockFetch(url=>url.endsWith("services")?{services:[]}:url.endsWith("tasks")?{tasks:[]}:url.endsWith("peers")?{peers:[]}:{ok:true})).scan();
+    await new Engine(s,local,mockFetch(url=>url.endsWith("services")?{services:[]}:url.endsWith("tasks")?{tasks:[]}:url.endsWith("peers")?{peers:[]}:{ok:true})).scan();
     expect(s.get<{staleAfterMs:number}>("check","r")?.staleAfterMs).toBe(300_000*3+5000);
   });
 });
@@ -528,7 +534,7 @@ describe("Task policies",()=>{
     expect(taskSample({...task,state:{lastStatus:"skipped",lastRunAt:"2026-10-01T08:00:00Z"}},DEFAULT_SETTINGS,at,{errorThreshold:1}).verdict).toBe("fail");
   });
   test("policies are validated, stored, listed and cleared through the API",async()=>{
-    const s=store(),handler=api(new Engine(s,{api:"http://space.test",machine:"local",dataDir:"/tmp",retentionDays:30},mockFetch(()=>({services:[],tasks:[],peers:[]}))));
+    const s=store(),handler=api(new Engine(s,local,mockFetch(()=>({services:[],tasks:[],peers:[]}))));
     const put=(id:string,body:unknown)=>handler(new Request(`http://ops.test/api/task-policies/${id}`,{method:"PUT",headers:{"content-type":"application/json",origin:"http://ops.test"},body:JSON.stringify(body)}));
     expect((await put("us",{deadlineMinutes:0})).status).toBe(400);
     expect((await put("bad id",{deadlineMinutes:60})).status).toBe(400);
@@ -558,7 +564,7 @@ describe("Repeated skips",()=>{
   test("a holiday skip is healthy even under an error threshold of one",async()=>{
     const s=store(),t:Task={id:"cn",app:"picker",name:"daily-sync",enabled:true,orphaned:false,timeoutMs:60000,state:{lastStatus:"skipped",lastRunAt:new Date().toISOString(),lastDurationMs:5}};
     s.put("taskPolicy","cn",{errorThreshold:1});
-    await new Engine(s,{api:"http://space.test",machine:"local",dataDir:"/tmp",retentionDays:30},mockFetch(url=>url.endsWith("services")?{services:[]}:url.endsWith("/api/tasks")?{tasks:[t]}:url.includes("/runs")?{runs:[closed(0)]}:{peers:[]})).scan();
+    await new Engine(s,local,mockFetch(url=>url.endsWith("services")?{services:[]}:url.endsWith("/api/tasks")?{tasks:[t]}:url.includes("/runs")?{runs:[closed(0)]}:{peers:[]})).scan();
     expect(s.get<CheckLike>("check","task:cn")?.status).toBe("healthy");
     expect(s.activeIncident("task:cn")).toBeUndefined();
   });
@@ -606,7 +612,7 @@ describe("Operator incidents",()=>{
     expect(s.scanRecord(at+999)).toBeNull();
   });
   test("API: create, note, resolve, acknowledge; validation and the access identity",async()=>{
-    const s=store(),handler=api(new Engine(s,{api:"http://space.test",machine:"local",dataDir:"/tmp",retentionDays:30}));fail(s,3);
+    const s=store(),handler=api(new Engine(s,local));fail(s,3);
     const post=(path:string,body:unknown,extra:Record<string,string>={})=>handler(new Request(`http://ops.test${path}`,{method:"POST",headers:{"content-type":"application/json",origin:"http://ops.test",...extra},body:JSON.stringify(body)}));
     const auto=s.activeIncident("one")!.id;
     expect((await post(`/api/incidents/${auto}/notes`,{text:" "})).status).toBe(400);
@@ -644,7 +650,7 @@ describe("Inspections (点检)",()=>{
   test("a scan reads declared checks, never opens incidents and forgets undeclared ones",async()=>{
     const s=store();let checks=[hk];
     const fetcher=mockFetch(url=>url.endsWith("/api/checks")?{checks}:url.includes("8975")?{today:{open:true,done:false}}:url.endsWith("services")?{services:[]}:url.endsWith("/api/tasks")?{tasks:[]}:{peers:[]});
-    const engine=new Engine(s,{api:"http://space.test",machine:"local",dataDir:"/tmp",retentionDays:30},fetcher);
+    const engine=new Engine(s,local,fetcher);
     await engine.scan();
     const snap=engine.snapshot();
     expect(snap.inspections?.map(i=>[i.id,i.state])).toEqual([["picker/hk-today",expect.stringMatching(/pending|late/)]]);
@@ -794,7 +800,7 @@ describe("Backups",()=>{
     const store1=store();expect(store1.observe(backupSample(s,failed,now-26*H,now),now).status).toBe("failing");expect(store1.activeIncident("task:b-news")).toBeDefined();
   });
   function space(tasks:Task[],runs:unknown[]=[]){return mockFetch(url=>url.includes("/runs")?{runs}:url.endsWith("/api/tasks")?{tasks}:url.endsWith("services")?{services:[]}:url.endsWith("/api/checks")?{checks:[]}:{peers:[]});}
-  const engine=(s:Store,f:typeof fetch)=>new Engine(s,{api:"http://space.test",machine:"local",dataDir:"/tmp",retentionDays:30},f);
+  const engine=(s:Store,f:typeof fetch)=>new Engine(s,local,f);
   test("without a destination: one reminder on the snapshot, dashboard, panel card and evidence, never a check or a count",async()=>{
     const s=store(),e=engine(s,space([]));await e.scan();
     const snap=e.snapshot();expect(snap.backup).toMatchObject({configured:false,tasks:0});
@@ -813,7 +819,8 @@ describe("Backups",()=>{
     expect(s.snapshot("local",Date.now()+10*60_000,240_000).backup).toBeUndefined();
   });
   test("with a destination: no reminder, and a failed backup opens an incident on the first scan",async()=>{
-    const recent=Date.now(),tasks=[verify,{...backup("news",{lastStatus:"error",lastRunAt:new Date(recent-H).toISOString(),lastDurationMs:5000,nextRunAt:new Date(recent+23*H).toISOString(),consecutiveErrors:1}),createdAt:"2026-11-01T00:00:00Z"}];
+    // The engine scans on the real clock, so the verify task's schedule is set around it too (the fixed fixture's next run is long past by now).
+    const recent=Date.now(),tasks=[{...verify,state:{...verify.state,lastRunAt:iso(recent-2*24*H),nextRunAt:iso(recent+5*24*H)}},{...backup("news",{lastStatus:"error",lastRunAt:new Date(recent-H).toISOString(),lastDurationMs:5000,nextRunAt:new Date(recent+23*H).toISOString(),consecutiveErrors:1}),createdAt:"2026-11-01T00:00:00Z"}];
     const s=store(),e=engine(s,space(tasks,[{status:"error",startedAt:recent-H},{status:"ok",startedAt:recent-25*H,endedAt:recent-25*H+5000}]));await e.scan();
     const snap=e.snapshot();expect(snap.backup).toMatchObject({configured:true,tasks:2});
     expect(widget(snap).blocks.some(b=>JSON.stringify(b.label).includes("Backups"))).toBe(false);
@@ -827,7 +834,7 @@ describe("Space uptime",()=>{
   const up={startedAt:"2026-11-22T08:00:00.000Z",currentMs:3*86_400_000+4*3600_000,totalMs:412*3600_000,firstStartedAt:"2026-10-01T00:00:00.000Z",restarts:5};
   // Space's own API: empty lists, and /api/space/uptime answering `uptime` (status 200) or refusing.
   const space=(status:number,body:unknown):typeof fetch=>(async(input:RequestInfo|URL)=>{const u=String(input);if(u.endsWith("/api/space/uptime"))return Response.json(body,{status});return Response.json(u.endsWith("/api/tasks")?{tasks:[]}:u.endsWith("services")?{services:[]}:u.endsWith("/api/checks")?{checks:[]}:{peers:[]});}) as typeof fetch;
-  const engine=(s:Store,f:typeof fetch)=>new Engine(s,{api:"http://space.test",machine:"local",dataDir:"/tmp",retentionDays:30},f);
+  const engine=(s:Store,f:typeof fetch)=>new Engine(s,local,f);
   test("read each scan into the snapshot, the dashboard and the panel card, never as a check",async()=>{
     const s=store(),e=engine(s,space(200,{ok:true,uptime:up}));await e.scan();
     const snap=e.snapshot();expect(snap.uptime).toMatchObject(up);expect(Number.isFinite(Date.parse(snap.uptime!.observedAt))).toBe(true);
@@ -870,7 +877,7 @@ describe("Forgetting a check",()=>{
   const post=(handler:ReturnType<typeof api>,id:string)=>handler(new Request(`http://ops.test/api/checks/${encodeURIComponent(id)}/forget`,{method:"POST",headers:{"content-type":"application/json",origin:"http://ops.test"},body:"{}"}));
   test("only a check that is no longer observed is forgotten, with its open incident resolved",async()=>{
     const s=store();let services=[{app:"gone",title:"Gone",status:"active",health:"down"},{app:"here",title:"Here",status:"active",health:"ok"}];
-    const e=new Engine(s,{api:"http://space.test",machine:"local",dataDir:"/tmp",retentionDays:30},mockFetch(url=>url.endsWith("services")?{services}:url.endsWith("tasks")?{tasks:[]}:{peers:[]}));
+    const e=new Engine(s,local,mockFetch(url=>url.endsWith("services")?{services}:url.endsWith("tasks")?{tasks:[]}:{peers:[]}));
     for(let i=0;i<3;i++)await e.scan();
     const incident=s.activeIncident("service:gone")!;expect(incident).toBeDefined();
     const handler=api(e);

@@ -1,12 +1,12 @@
 # The installation package's declaration (ai-space docs/app-packages.md, docs/app-catalog.md).
 # space.yaml stays spec 1 for the git deployment; the components here (everything but spec,
-# version, requires, offline, launch and build) must equal its own: src/release.test.ts checks.
+# version, requires, offline, launch, build and counterparts) must equal its own: src/release.test.ts checks.
 # Release: raise `version` (and package.json's), then tag v<version>; .github/workflows/release.yml
 # builds, signs and publishes. `bun run pack` builds the same packages locally.
 
 spec: 2
 name: space-ops
-version: 0.2.0
+version: 0.2.1
 title: Space Ops
 description: Monitor services, tasks and data with reusable checks, incident evidence and peer visibility.
 icon: icon.png
@@ -45,11 +45,19 @@ launch:
   health: /healthz
 
 # How a checkout becomes the package: in a scratch copy, never in this tree. The agents' prompts,
-# the skill and src/inspect.ts (the agents' one shell command) ship beside the bundle.
+# the skill and src/inspect.ts (the agents' one shell command, with the one module it imports) ship
+# beside the bundle.
 build:
   install: bun install --frozen-lockfile
   run: bun run build
-  include: [dist, icon.png, agents, skills, src/inspect.ts]
+  include: [dist, icon.png, agents, skills, src/inspect.ts, src/counterparts.ts]
+
+# This app on another machine (spec 2 only; ai-space docs/cross-machine.md): a hub reads each copy's
+# snapshot and, for a diagnosis, its evidence, with a service token. Both are plain GETs of this
+# machine's own data, never its peers'. Each connection needs `space connection same-app <id> on`.
+counterparts:
+  protocol: 1
+  paths: [/api/snapshot, /api/evidence]
 
 storage:
   database: sqlite

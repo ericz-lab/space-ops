@@ -9,7 +9,7 @@ import { notices, type Check, type Coverage, type PeerView, type Report, type Re
  * what was collected, and every source that was not read is listed as such. Nothing is repaired.
  *
  * Each collector gathers only its own machine (`GET /api/evidence`); the machine that runs a diagnosis
- * reads its peers' evidence through the authenticated Space peer proxy, as it reads their snapshots.
+ * reads its peers' evidence the way it reads their snapshots: a counterpart's service token, else the Space peer proxy.
  */
 
 const APP_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -101,13 +101,13 @@ export async function collectEvidence(engine: Engine, opts: DiagnoseOptions = {}
   return { machine, generatedAt: new Date(now).toISOString(), text: parts.join("\n\n"), coverage, targets: apps.map(a => `${machine}/${a}`) };
 }
 
-/** A peer's own evidence through the Space peer proxy; without it, its last snapshot, marked as such. */
+/** A peer's own evidence, read the way its snapshot is (a counterpart's service token, or the Space peer proxy); without it, its last snapshot, marked as such. */
 export async function peerEvidence(engine: Engine, peer: PeerView, now = Date.now()): Promise<Evidence> {
   const reason = (e: unknown) => clip(e instanceof Error ? e.message : e, 160);
   let why = "no peer URL is known yet";
-  if (peer.url && /\/api\/snapshot$/.test(peer.url)) {
+  if ((peer.via === "counterpart" && peer.space) || (peer.url && /\/api\/snapshot$/.test(peer.url))) {
     try {
-      const d = await readJson(peer.url.replace(/\/api\/snapshot$/, "/api/evidence"), 65_000, engine.fetcher) as Partial<Evidence> & { ok?: boolean; version?: number };
+      const d = await engine.readPeer(peer, "/api/evidence", 65_000) as Partial<Evidence> & { ok?: boolean; version?: number };
       if (d.version !== 1 || typeof d.text !== "string" || !Array.isArray(d.coverage) || d.machine !== peer.name) throw new Error("Invalid evidence response");
       return { machine: peer.name, generatedAt: String(d.generatedAt), text: `Evidence collected on ${peer.name} at ${d.generatedAt}.\n\n${d.text.slice(0, 150_000)}`, coverage: d.coverage.slice(0, 20).map(c => ({ name: String(c.name), status: c.status, detail: clip(c.detail, 300) }) as Coverage), targets: Array.isArray(d.targets) ? d.targets.slice(0, 20).map(String) : [] };
     } catch (e) { why = reason(e); }

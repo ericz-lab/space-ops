@@ -2,6 +2,7 @@ import { ruleActive, pendingDeadline } from "./rules.ts";
 import { Store } from "./store.ts";
 import { declared, inspect } from "./inspections.ts";
 import { parseUptime } from "./uptime.ts";
+import { counterpartJson, listCounterparts, proxyUrl, serviceTokens, type PeerPath } from "./counterparts.ts";
 import { backupConfigured, backupSample, declaredNoop, hostSamples, httpProbe, isBackupTask, lastSuccess, readHostResources, readJson, repeatedSkip, taskSample, withRecoveryEvidence, type CpuTicks, type Task } from "./probes.ts";
 import { SLEEP_HOURS, type BackupState, type Check, type PeerPolicy, type PeerView, type Sample, type Snapshot, type TaskPolicy } from "./types.ts";
 
@@ -12,8 +13,22 @@ export class Engine {
   private tickAt = 0;
   /** CPU counters of the previous scan: the next scan's CPU percentage covers the interval between them. */
   private cpuTicks: CpuTicks | null = null;
-  /** `cpuSettleMs`: on the first scan, wait this long between two CPU samples so the number exists at once (0 = wait for the next scan). */
-  constructor(readonly store: Store, readonly config: { api: string; machine: string; dataDir: string; retentionDays: number; appToken?: string; peers?: { name: string; url: string }[]; cpuSettleMs?: number }, readonly fetcher: typeof fetch = fetch) {}
+  /** Service tokens for the counterparts (this app installed as a package on another machine), one per Space. */
+  readonly tokens: ReturnType<typeof serviceTokens>;
+  /**
+   * `cpuSettleMs`: on the first scan, wait this long between two CPU samples so the number exists at once (0 = wait for the next scan).
+   * `readHost`: how this machine is measured (default: the real CPU, memory and data disk); tests pass a fixed reading.
+   */
+  constructor(readonly store: Store, readonly config: { api: string; machine: string; dataDir: string; retentionDays: number; appToken?: string; peers?: { name: string; url: string }[]; cpuSettleMs?: number; readHost?: typeof readHostResources }, readonly fetcher: typeof fetch = fetch) { this.tokens = serviceTokens({ api: config.api, appToken: config.appToken, fetcher }); }
+  /**
+   * One of a peer's own paths (`/api/snapshot`, `/api/evidence`): over a service token for a counterpart, else
+   * at its snapshot url (the Space peer proxy, or an OPS_PEERS entry), the path swapped in.
+   */
+  readPeer(peer: PeerRoute, path: PeerPath, timeoutMs: number): Promise<any> {
+    if (peer.via === "counterpart" && peer.space) return counterpartJson(this.tokens, peer.space, path, { fetcher: this.fetcher, timeoutMs });
+    if (!peer.url || !/\/api\/snapshot$/.test(peer.url)) return Promise.reject(new Error("no peer URL is known yet"));
+    return readJson(peer.url.replace(/\/api\/snapshot$/, path), timeoutMs, this.fetcher);
+  }
   /** Scan cadence from Settings, so the operator changes it without a restart. */
   intervalMs() { return this.store.settings().scanMinutes * 60_000; }
   /** How long a scan stays current: four cadences, never under four minutes. */
@@ -70,23 +85,36 @@ export class Engine {
         });
       }),
       source("peers", async () => {
-        const d = await get("/api/peers"); if (!Array.isArray(d.peers)) throw new Error("Invalid peers response");
-        const peers: { name:string; url:string }[] = d.peers.map((p:{name:string})=>({name:p.name,url:`${this.config.api}/api/peers/${encodeURIComponent(p.name)}/apps/space-ops/proxy/api/snapshot`}));
-        // How Space reaches each peer (`http` or a package `connection`; an older Space says nothing): it decides which errors mean asleep.
-        const via = new Map<string,PeerVia>((d.peers as {name:string;via?:unknown}[]).flatMap(p=>p.via==="http"||p.via==="connection"?[[p.name,p.via] as [string,PeerVia]]:[]));
+        // Two lists, merged by the peer's name: the Space's peers (this app as a spec-1 source app there, read through
+        // the GET-only proxy) and its counterparts (this app installed as a package there, read with a service token).
+        // A name in both is the counterpart. One list failing keeps its peers as last stored, so it never empties the other.
+        const [listed, found] = await Promise.allSettled([get("/api/peers"), listCounterparts({ api: this.config.api, appToken: this.config.appToken, fetcher: this.fetcher, local: this.config.machine })]);
+        const fromSpace = listed.status === "fulfilled" && Array.isArray(listed.value?.peers) ? listed.value.peers as {name:string;error?:unknown}[] : null;
+        const fromCounterparts = found.status === "fulfilled" ? found.value : null;
+        if (!fromSpace && !fromCounterparts) throw new Error("No peer list answered");
+        const known = this.store.list<PeerView>("peer");
+        const byName = new Map<string, PeerRoute>();
+        if (fromSpace) { for (const p of fromSpace) if (typeof p?.name === "string" && p.name) byName.set(p.name, { name: p.name, via: "proxy", url: proxyUrl(this.config.api, p.name, "/api/snapshot") }); }
+        else { for (const k of known) if (k.via !== "counterpart" && k.url) byName.set(k.name, { name: k.name, via: "proxy", url: k.url }); }
+        if (fromCounterparts) { for (const c of fromCounterparts) byName.set(c.name, { name: c.name, via: "counterpart", space: c.space }); }
+        else { for (const k of known) if (k.via === "counterpart" && k.space && !byName.has(k.name)) byName.set(k.name, { name: k.name, via: "counterpart", space: k.space }); }
+        const peers = [...byName.values()];
+        // How Space reaches each peer it lists (`http` or a package `connection`; an older Space says nothing): it decides which errors mean asleep.
+        const channel = new Map<string,PeerChannel>((fromSpace ?? []).flatMap(p=>{ const v=(p as {via?:unknown}).via; return v==="http"||v==="connection"?[[p.name,v] as [string,PeerChannel]]:[]; }));
         // Why Space itself cannot reach a peer (its last refresh's error, such as a tunnel with no connector): the likeliest cause when the snapshot read fails too.
-        const spaceSays = new Map<string,string>((d.peers as {name:string;error?:unknown}[]).flatMap(p=>typeof p.error==="string"&&p.error?[[p.name,p.error.slice(0,200)] as [string,string]]:[]));
+        const spaceSays = new Map<string,string>((fromSpace ?? []).flatMap(p=>typeof p.error==="string"&&p.error?[[p.name,p.error.slice(0,200)] as [string,string]]:[]));
         for (const peer of this.config.peers ?? []) if (!peers.some(p=>p.name===peer.name)) peers.push(peer);
         // Read every listed peer first: a newly named peer's snapshot says whether it is a known machine renamed.
-        const known = this.store.list<PeerView>("peer"), read = new Map<string, Snapshot>(), failed = new Map<string, string>();
+        const read = new Map<string, Snapshot>(), failed = new Map<string, string>();
         await pool(peers, 3, async p => {
           try {
-            const snap = await readJson(p.url,10000,this.fetcher) as Snapshot;
+            // A counterpart's link may be slow (the connection channel): it gets longer than the proxy's 10 s.
+            const snap = await this.readPeer(p, "/api/snapshot", p.via === "counterpart" ? COUNTERPART_READ_MS : PROXY_READ_MS) as Snapshot;
             if (snap.version !== 1 || !Array.isArray(snap.checks) || !Array.isArray(snap.incidents) || typeof snap.machine !== "string" || !Number.isFinite(Date.parse(snap.generatedAt))) throw new Error("Invalid snapshot");
             const lease=Number.isFinite(snap.staleAfterMs)&&snap.staleAfterMs>=60_000&&snap.staleAfterMs<=14_400_000?snap.staleAfterMs:240_000;
             if (!snap.lastScanAt || !Number.isFinite(Date.parse(snap.lastScanAt)) || now-Date.parse(snap.lastScanAt)>lease || Date.parse(snap.lastScanAt)>now+60_000) throw new Error(SCAN_EXPIRED);
             read.set(p.name, snap);
-          } catch (e) { failed.set(p.name, readFailure(e)); /* Recorded below as unavailable. */ }
+          } catch (e) { failed.set(p.name, readFailure(e, p.via === "counterpart" ? COUNTERPART_READ_MS : PROXY_READ_MS)); /* Recorded below as unavailable. */ }
         });
         // The list answered, so a peer it no longer names was renamed or removed: a rename carries the machine's data over, a removal retires it.
         // A rename can only land on a peer never read before (`fresh`): one already read is a machine of its own.
@@ -103,14 +131,19 @@ export class Engine {
         for (const p of peers) {
           const prev = this.store.get<PeerView>("peer",p.name), snap = read.get(p.name);
           if (snap) {
-            this.store.put("peer",p.name,{name:p.name,url:p.url,status:"healthy",snapshot:snap,receivedAt:new Date().toISOString()} satisfies PeerView);
+            this.store.put("peer",p.name,{...route(p),status:"healthy",snapshot:snap,receivedAt:new Date().toISOString()} satisfies PeerView);
             observe({id:`peer:${p.name}`,name:p.name,app:"peers",kind:"peer",coverage:"availability",verdict:"pass",code:"peer_ok",detail:"Peer collector is reporting fresh observations"});
           } else {
-            const down = peerDown(spaceSays.get(p.name) ?? failed.get(p.name), prev?.receivedAt ?? null, this.store.get<PeerPolicy>("peerPolicy",p.name), this.store.get<Check>("check",`peer:${p.name}`), now, via.get(p.name));
-            this.store.put("peer",p.name,{name:p.name,url:p.url,status:"unknown",error:down.detail,snapshot:prev?.snapshot??null,receivedAt:prev?.receivedAt??null} satisfies PeerView);
+            // The Space's peer error is about its proxy link: for a counterpart its own read's failure comes first.
+            // A counterpart is always reached over a package connection, whatever the Space's peer list says.
+            const down = peerDown(p.via === "counterpart" ? failed.get(p.name) ?? spaceSays.get(p.name) : spaceSays.get(p.name) ?? failed.get(p.name), prev?.receivedAt ?? null, this.store.get<PeerPolicy>("peerPolicy",p.name), this.store.get<Check>("check",`peer:${p.name}`), now, p.via === "counterpart" ? "connection" : channel.get(p.name));
+            this.store.put("peer",p.name,{...route(p),status:"unknown",error:down.detail,snapshot:prev?.snapshot??null,receivedAt:prev?.receivedAt??null} satisfies PeerView);
             observe({id:`peer:${p.name}`,name:p.name,app:"peers",kind:"peer",coverage:"availability",verdict:"fail",...down});
           }
         }
+        // Every peer known is updated; the source itself still fails when one of its lists did not answer.
+        if (!fromSpace) throw new Error("Space peer list unavailable");
+        if (!fromCounterparts) throw new Error("Space counterparts list unavailable");
       }),
       // Apps' declared checks (点检): read for the inspection page, never observed as faults.
       source("checks", async () => {
@@ -120,7 +153,7 @@ export class Engine {
       }),
       // How long this Space has run (information, never a check): an older Space, or one that refuses the app token, answers nothing and nothing is shown.
       get("/api/space/uptime").then(d=>{const u=parseUptime(d,new Date().toISOString());if(u)this.store.put("meta","uptime",u);},()=>{}),
-      readHostResources(this.config.dataDir,this.cpuTicks,this.config.cpuSettleMs??0,now).then(({resources,ticks})=>{ this.cpuTicks=ticks; this.store.put("meta","resources",resources); hostSamples(resources,settings).forEach(observe); }),
+      (this.config.readHost??readHostResources)(this.config.dataDir,this.cpuTicks,this.config.cpuSettleMs??0,now).then(({resources,ticks})=>{ this.cpuTicks=ticks; this.store.put("meta","resources",resources); hostSamples(resources,settings).forEach(observe); }),
       pool(this.store.rules(),4,async rule=>{
         seen.add(rule.id);
         const control = this.store.get<{enabled?:boolean}>("control",rule.id);
@@ -156,10 +189,15 @@ export class Engine {
     }
   }
 }
+/** How one peer is read: by the Space peer proxy (or an OPS_PEERS url), or as a counterpart with a service token. */
+export type PeerRoute = { name: string; via?: "proxy" | "counterpart"; url?: string; space?: string };
+/** What a peer view keeps of its route: never a token, nor a token's url. */
+const route = (p: PeerRoute): Pick<PeerView, "name" | "url" | "via" | "space"> => p.via === "counterpart" ? { name: p.name, via: "counterpart", space: p.space } : { name: p.name, url: p.url, ...(p.via ? { via: p.via } : {}) };
+const PROXY_READ_MS = 10_000, COUNTERPART_READ_MS = 30_000;
 /** Why a peer's snapshot could not be read, in a few words; for a refused read the proxy's status is all there is. */
-function readFailure(e: unknown): string {
+function readFailure(e: unknown, timeoutMs = PROXY_READ_MS): string {
   const err = e as Error;
-  if (err?.name === "TimeoutError") return "no answer within 10 s";
+  if (err?.name === "TimeoutError") return `no answer within ${timeoutMs / 1000} s`;
   const m = String(err?.message ?? e);
   // Cloudflare answered for a tunnel with no connector: worded as Space words it.
   if (m === "HTTP 530 (Cloudflare 1033)") return "tunnel not connected (Cloudflare 1033)";
@@ -176,26 +214,30 @@ export function peerFailure(reason: string | undefined, receivedAt: string | nul
 }
 /** A peer whose snapshot answered but whose collector has not scanned within its lease, as right after the machine wakes. */
 const SCAN_EXPIRED = "its last scan expired or its clock differs";
-/** How Space reaches a peer, as its peer list says: `http` (a URL, often a Cloudflare tunnel) or a package `connection`. */
-export type PeerVia = "http" | "connection";
+/**
+ * How Space reaches a peer: `http` (a URL, often a Cloudflare tunnel) or a package `connection`, as its peer list says
+ * (`via` there); a counterpart is always `connection`. Not the same as PeerRoute's `via`, which says how this app reads it.
+ */
+export type PeerChannel = "http" | "connection";
 /**
  * Errors that mean a peer is out of reach the way a sleeping or offline machine is, by the channel they hold for.
- * `any`: Cloudflare has no connector for the peer's tunnel (Space says `tunnel not connected (Cloudflare 1033)`), whatever
- * the list says of the channel (an older Space names none). `connection`: the package connection's own words for a peer
- * that is not there: the request was cut off with the link, the remote end is not connected, or it never answered.
- * Add a row when Space words a dead channel anew.
+ * `any`: Cloudflare has no connector for the peer's tunnel (Space says `tunnel not connected (Cloudflare 1033)`), or the
+ * Space refuses a counterpart's service token because `the other Space is offline`, whatever the list says of the
+ * channel (an older Space names none). `connection`: the package connection's own words for a peer that is not there:
+ * the request was cut off with the link, the remote end is not connected (`remote Space is offline; last heard ...`),
+ * or it never answered. Add a row when Space words a dead channel anew.
  */
-const ASLEEP: { via: PeerVia | "any"; pattern: RegExp }[] = [
-  { via: "any", pattern: /\btunnel not connected\b|\bCloudflare 1033\b/i },
+const ASLEEP: { via: PeerChannel | "any"; pattern: RegExp }[] = [
+  { via: "any", pattern: /\btunnel not connected\b|\bCloudflare 1033\b|\bthe other Space is offline\b/i },
   { via: "connection", pattern: /\brequest aborted\b|\bremote Space is offline\b|\bremote response timed out\b|\bconnection is down\b/i },
 ];
 /** The reason, when it says the peer is unreachable as an asleep machine is over the channel `via`; otherwise undefined. */
-export function asleepReason(reason: string | undefined, via?: PeerVia): string | undefined {
+export function asleepReason(reason: string | undefined, via?: PeerChannel): string | undefined {
   if (!reason) return undefined;
   const row = ASLEEP.find(r => (r.via === "any" || r.via === via) && r.pattern.test(reason));
   return !row ? undefined : row.via === "connection" ? `${reason} over the connection` : reason;
 }
-/** Cloudflare has no connector for the peer's tunnel: the machine sleeps, is offline, or its connector stopped. */
+/** Cloudflare has no connector for the peer's tunnel, or a counterpart's Space is offline: the machine sleeps, is offline, or its connector stopped. */
 export function tunnelClosed(reason: string | undefined): boolean {
   return asleepReason(reason) !== undefined;
 }
@@ -207,7 +249,7 @@ export function tunnelClosed(reason: string | undefined): boolean {
  * scanned since the machine woke. Any other reason (an error status such as HTTP 502 or 403, a rejected token, this
  * collector's own read timing out) keeps the default severity, as does every peer without the policy.
  */
-export function peerDown(reason: string | undefined, receivedAt: string | null, policy: PeerPolicy | null, prev: Pick<Check, "code" | "failedAt"> | null, now: number, via?: PeerVia): Pick<Sample, "code" | "detail" | "severity"> {
+export function peerDown(reason: string | undefined, receivedAt: string | null, policy: PeerPolicy | null, prev: Pick<Check, "code" | "failedAt"> | null, now: number, via?: PeerChannel): Pick<Sample, "code" | "detail" | "severity"> {
   const seen = asleepReason(reason, via);
   const detail = peerFailure(seen ?? reason, receivedAt);
   if (!policy?.maySleep || !(seen || (reason === SCAN_EXPIRED && prev?.code === "peer_asleep"))) return { code: "peer_unavailable", detail };
