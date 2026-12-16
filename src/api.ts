@@ -1,6 +1,7 @@
 import { validateRule } from "./rules.ts";
 import type { Engine } from "./engine.ts";
 import type { Diagnosis } from "./diagnose.ts";
+import { packedJson } from "./counterparts.ts";
 import { parseUptime, runSpan, totalSpan, uptimeAt, uptimeText } from "./uptime.ts";
 import { BACKUP_UNCONFIGURED, notices, type Check, type PeerPolicy, type Settings, type Snapshot, type TaskPolicy } from "./types.ts";
 
@@ -23,14 +24,16 @@ export function api(engine: Engine, diagnosis?: Diagnosis) {
       const body = async()=>{const text=await req.text(); if(text.length>32768) throw new Error("Request too large"); return JSON.parse(text);};
       const policies = (kind:string)=>Object.fromEntries((store.db.query("SELECT id,body FROM documents WHERE kind=?").all(kind) as {id:string;body:string}[]).map(r=>[r.id,JSON.parse(r.body)]));
       if (path === "/healthz") { const last=store.get<number>("meta","scan"); const ok=!!last && Date.now()-last<engine.leaseMs(); return json({ok,lastScanAt:last?new Date(last).toISOString():null},ok?200:503); }
-      if (req.method === "GET" && path === "/api/snapshot") return json(engine.snapshot());
+      // Snapshot and evidence: this machine only, never its peers', whoever asks (a page, the Space peer proxy, a
+      // counterpart's service token with X-Space-Caller-App), so neither fans out. `?gzip=1` (the counterpart path) packs a large one.
+      const noStore = {"cache-control":"no-store","x-content-type-options":"nosniff"};
+      if (req.method === "GET" && path === "/api/snapshot") return packedJson(engine.snapshot(),req,noStore);
       // `notices`: every machine's reminders (a backup destination not configured), never counted as checks.
       // `uptime`: how long each machine's Space has run, in words too (information, never a check); a machine whose Space does not say is left out.
       if (req.method === "GET" && path === "/api/dashboard") { const local=engine.snapshot(),peers=engine.peers(),machines=[{machine:local.machine,snapshot:local as Snapshot|null,fresh:true},...peers.map(p=>({machine:p.name,snapshot:p.snapshot,fresh:p.status==="healthy"}))]; return json({ok:true,local,peers,notices:machines.flatMap(m=>m.snapshot?notices(m.snapshot).map(n=>({machine:m.machine,...n})):[]),uptime:machines.flatMap(m=>{const u=parseUptime(m.snapshot?.uptime);return u?[{machine:m.machine,...u,text:uptimeText(u,"en",Date.now(),m.fresh)}]:[];}),rules:store.rules(),settings:store.settings(),taskPolicies:policies("taskPolicy"),peerPolicies:policies("peerPolicy"),busy:engine.busy(),reports:store.reports(),diagnosisReady:!!diagnosis?.ready(),scan:{intervalMs:engine.intervalMs(),nextAt:engine.nextScanAt()},notificationQueue:store.db.query("SELECT COUNT(*) AS pending,SUM(CASE WHEN attempts>=10 THEN 1 ELSE 0 END) AS failed FROM outbox").get(),notificationReady:!!engine.config.appToken}); }
       if (req.method === "GET" && path === "/api/widget") return json(widget(engine.snapshot()));
       if (req.method === "GET" && path.startsWith("/api/checks/")) { const id=decodeURIComponent(path.slice(12)); return json({ok:true,check:store.get<Check>("check",id),history:store.history(id)}); }
-      // This machine only, never its peers: a hub reads it through the Space peer proxy, so evidence does not fan out.
-      if (req.method === "GET" && path === "/api/evidence") { if(!diagnosis)return json({ok:false,error:"Diagnosis is unavailable"},503); return json({ok:true,version:1,...await diagnosis.evidence()}); }
+      if (req.method === "GET" && path === "/api/evidence") { if(!diagnosis)return json({ok:false,error:"Diagnosis is unavailable"},503); return packedJson({ok:true,version:1,...await diagnosis.evidence()},req,noStore); }
       if (req.method === "GET" && path === "/api/reports") return json({ok:true,reports:store.reports(100)});
       if (req.method === "GET" && path.startsWith("/api/reports/")) { const r=store.report(decodeURIComponent(path.slice(13))); return r?json({ok:true,report:r}):json({ok:false,error:"Report not found"},404); }
       if (req.method === "POST" && path === "/api/reports") {
