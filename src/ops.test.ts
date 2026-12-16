@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { Store } from "./store.ts";
 import { assertionsResult, field, validateRule } from "./rules.ts";
 import { backupConfigured, backupSample, declaredNoop, httpProbe, readJson, repeatedSkip, taskSample, withRecoveryEvidence, type CpuTicks, type Task } from "./probes.ts";
-import { Engine, peerDown, renames, tunnelClosed } from "./engine.ts";
+import { Engine, asleepReason, peerDown, renames, tunnelClosed } from "./engine.ts";
 import { api, widget } from "./api.ts";
 import { BACKUP_UNCONFIGURED, DEFAULT_SETTINGS, type DeclaredCheck, type PeerView, type Sample, type Snapshot } from "./types.ts";
 import { snapshotEvidence } from "./diagnose.ts";
@@ -210,6 +210,47 @@ describe("Collector and API",()=>{
     // Never read: counted from when this failure began.
     expect(peerDown(closed,null,policy,null,now).severity).toBe("info");
     expect(peerDown(closed,null,policy,{code:"peer_asleep",failedAt:day},now).severity).toBe("warning");
+  });
+  test("over a connection, a peer that may sleep is asleep when the channel says the remote is gone, never for an error status",()=>{
+    const now=at,last="2026-10-01T09:00:00.000Z",day=new Date(now-25*3600_000).toISOString(),policy={maySleep:true} as const;
+    // The channel's words for a peer that is not there count only on that channel; the tunnel's count on any.
+    for(const gone of ["request aborted","remote Space is offline","remote response timed out","connection is down"]){
+      expect(asleepReason(gone,"connection")).toBe(`${gone} over the connection`);
+      expect(asleepReason(gone,"http")).toBeUndefined();expect(asleepReason(gone)).toBeUndefined();
+    }
+    expect(asleepReason("tunnel not connected (Cloudflare 1033)","connection")).toBe("tunnel not connected (Cloudflare 1033)");
+    // The newer core words an offline remote with when it was last heard; a counterpart's refused token says the other Space is offline.
+    expect(asleepReason("counterpart read failed (HTTP 502: remote Space is offline; last heard 2026-12-15T10:00:00Z)","connection")).toBe("counterpart read failed (HTTP 502: remote Space is offline; last heard 2026-12-15T10:00:00Z) over the connection");
+    expect(asleepReason("no service token (HTTP 502: the other Space is offline)")).toBe("no service token (HTTP 502: the other Space is offline)");
+    expect(peerDown("request aborted",last,policy,null,now,"connection")).toEqual({code:"peer_asleep",severity:"info",detail:"Peer collector is unavailable: request aborted over the connection; last snapshot 2026-10-01T09:00Z; this peer may sleep, so it is info for up to 24 h"});
+    expect(peerDown("remote Space is offline",last,policy,null,now,"connection")).toMatchObject({code:"peer_asleep",severity:"info"});
+    // Past its sleep hours: a warning again.
+    expect(peerDown("request aborted",day,policy,null,now,"connection")).toEqual({code:"peer_unavailable",severity:"warning",detail:`Peer collector is unavailable: request aborted over the connection; last snapshot ${day.slice(0,16)}Z; down longer than the 24 h this peer may sleep`});
+    // A peer that may not sleep: the same error is a fault.
+    expect(peerDown("request aborted",last,null,null,now,"connection")).toEqual({code:"peer_unavailable",detail:"Peer collector is unavailable: request aborted over the connection; last snapshot 2026-10-01T09:00Z"});
+    // Real failures stay real on a peer that may sleep, over either channel; so does the same text over a URL.
+    for(const via of ["connection","http",undefined] as const)
+      for(const reason of ["HTTP 502","HTTP 403","snapshot read failed (HTTP 502)","token rejected","no answer within 10 s",undefined])
+        expect(peerDown(reason,last,policy,{code:"peer_asleep",failedAt:last},now,via)).toEqual({code:"peer_unavailable",detail:peerDown(reason,last,null,null,now,via).detail});
+    expect(peerDown("request aborted",last,policy,null,now,"http").code).toBe("peer_unavailable");
+  });
+  test("a laptop on a connection sleeps as info and wakes without a notification",async()=>{
+    const s=store();let state:{proxy:"ok"|"down";space?:string}={proxy:"ok"};
+    const f=(async(input:RequestInfo|URL)=>{const url=String(input);
+      if(url.includes("/proxy/")){if(state.proxy==="down")return new Response("bad gateway",{status:502});return Response.json({version:1,machine:"laptop",generatedAt:new Date().toISOString(),lastScanAt:new Date().toISOString(),checks:[],incidents:[],history:[]});}
+      if(url.endsWith("/api/peers"))return Response.json({peers:[{name:"laptop",url:"connection:c-1",via:"connection",...(state.space?{error:state.space}:{})}]});
+      return Response.json(url.endsWith("services")?{services:[]}:url.endsWith("checks")?{checks:[]}:{tasks:[]});}) as typeof fetch;
+    const e=engine(s,f),check=()=>s.get<{status:string;code:string;severity?:string;detail:string}>("check","peer:laptop")!;
+    await e.scan();s.put("peerPolicy","laptop",{maySleep:true});s.put("settings","main",{...DEFAULT_SETTINGS,notifications:true});
+    state={proxy:"down",space:"request aborted"};for(let i=0;i<3;i++)await e.scan();
+    expect(check()).toMatchObject({status:"failing",code:"peer_asleep",severity:"info"});
+    expect(check().detail).toContain("request aborted over the connection; last snapshot");
+    const id=s.activeIncident("peer:laptop")!.id;expect(s.incident(id).severity).toBe("info");expect(outbox(s)).toHaveLength(0);
+    state={proxy:"down",space:"remote Space is offline"};await e.scan();expect(check()).toMatchObject({code:"peer_asleep",severity:"info"});
+    state={proxy:"ok"};await e.scan();await e.scan();expect(s.incident(id).status).toBe("resolved");expect(outbox(s)).toHaveLength(0);
+    // Awake but refusing: a warning from the start.
+    state={proxy:"down",space:"HTTP 403"};for(let i=0;i<3;i++)await e.scan();
+    expect(check()).toMatchObject({code:"peer_unavailable"});expect(s.activeIncident("peer:laptop")?.severity).toBe("warning");
   });
   test("a sleeping peer opens an info incident without a notification, and a warning once asleep too long",async()=>{
     const s=store();let state:{proxy:"ok"|"cf"|"stale"|"down";space?:string}={proxy:"ok"};

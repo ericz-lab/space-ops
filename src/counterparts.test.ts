@@ -115,6 +115,23 @@ describe("Peer discovery over two lists", () => {
     expect(check(s, "laptop")?.detail).toContain("its last scan expired or its clock differs");
   });
 
+  test("a counterpart that may sleep is asleep when its Space is offline, either wording, never for another error", async () => {
+    const s = store(); let answer: Response | undefined;
+    const e = engine(s, fakeSpace({ counterparts: [{ space: "sp-lap", name: "laptop" }], machines: { "sp-lap": snap("laptop") }, service: () => answer?.clone() }).f);
+    await e.scan(); s.put("peerPolicy", "laptop", { maySleep: true });
+    const sev = () => s.get<{ code: string; severity?: string; detail: string }>("check", "peer:laptop")!;
+    // The newer core's wording for a connection with nobody on the other end.
+    answer = Response.json({ ok: false, error: "remote Space is offline; last heard 2026-12-15T10:00:00Z" }, { status: 502 }); await e.scan();
+    expect(sev()).toMatchObject({ code: "peer_asleep", severity: "info" });
+    expect(sev().detail).toContain("counterpart read failed (HTTP 502: remote Space is offline; last heard 2026-12-15T10:00:00Z) over the connection; last snapshot ");
+    // The service-token refusal's wording.
+    answer = Response.json({ ok: false, error: "the other Space is offline" }, { status: 502 }); await e.scan();
+    expect(sev()).toMatchObject({ code: "peer_asleep", severity: "info" });
+    // Awake but failing: the default severity.
+    answer = Response.json({ ok: false, error: "app crashed" }, { status: 502 }); await e.scan();
+    expect(sev().code).toBe("peer_unavailable"); expect(sev().severity).toBeUndefined();
+  });
+
   test("a counterpart renamed on the Space carries its data over and keeps its Space id, no url", async () => {
     const s = store(), machines = { "sp-lap": snap("laptop", { collector: "col-1" } as Partial<Snapshot>) };
     await engine(s, fakeSpace({ counterparts: [{ space: "sp-lap", name: "laptop" }], machines }).f).scan();
