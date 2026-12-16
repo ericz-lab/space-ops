@@ -15,8 +15,11 @@ export class Engine {
   private cpuTicks: CpuTicks | null = null;
   /** Service tokens for the counterparts (this app installed as a package on another machine), one per Space. */
   readonly tokens: ReturnType<typeof serviceTokens>;
-  /** `cpuSettleMs`: on the first scan, wait this long between two CPU samples so the number exists at once (0 = wait for the next scan). */
-  constructor(readonly store: Store, readonly config: { api: string; machine: string; dataDir: string; retentionDays: number; appToken?: string; peers?: { name: string; url: string }[]; cpuSettleMs?: number }, readonly fetcher: typeof fetch = fetch) { this.tokens = serviceTokens({ api: config.api, appToken: config.appToken, fetcher }); }
+  /**
+   * `cpuSettleMs`: on the first scan, wait this long between two CPU samples so the number exists at once (0 = wait for the next scan).
+   * `readHost`: how this machine is measured (default: the real CPU, memory and data disk); tests pass a fixed reading.
+   */
+  constructor(readonly store: Store, readonly config: { api: string; machine: string; dataDir: string; retentionDays: number; appToken?: string; peers?: { name: string; url: string }[]; cpuSettleMs?: number; readHost?: typeof readHostResources }, readonly fetcher: typeof fetch = fetch) { this.tokens = serviceTokens({ api: config.api, appToken: config.appToken, fetcher }); }
   /**
    * One of a peer's own paths (`/api/snapshot`, `/api/evidence`): over a service token for a counterpart, else
    * at its snapshot url (the Space peer proxy, or an OPS_PEERS entry), the path swapped in.
@@ -147,7 +150,7 @@ export class Engine {
       }),
       // How long this Space has run (information, never a check): an older Space, or one that refuses the app token, answers nothing and nothing is shown.
       get("/api/space/uptime").then(d=>{const u=parseUptime(d,new Date().toISOString());if(u)this.store.put("meta","uptime",u);},()=>{}),
-      readHostResources(this.config.dataDir,this.cpuTicks,this.config.cpuSettleMs??0,now).then(({resources,ticks})=>{ this.cpuTicks=ticks; this.store.put("meta","resources",resources); hostSamples(resources,settings).forEach(observe); }),
+      (this.config.readHost??readHostResources)(this.config.dataDir,this.cpuTicks,this.config.cpuSettleMs??0,now).then(({resources,ticks})=>{ this.cpuTicks=ticks; this.store.put("meta","resources",resources); hostSamples(resources,settings).forEach(observe); }),
       pool(this.store.rules(),4,async rule=>{
         seen.add(rule.id);
         const control = this.store.get<{enabled?:boolean}>("control",rule.id);
