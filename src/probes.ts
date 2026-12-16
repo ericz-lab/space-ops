@@ -13,7 +13,8 @@ export function withSpaceToken(fetcher: typeof fetch, api: string, token?: strin
   const base = api.replace(/\/+$/, "") + "/";
   return ((input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-    if (!url.startsWith(base)) return fetcher(input, init);
+    // A service token's url (`/api/service/<connection>/<app>`) carries its own credential, X-Space-Service: never the app token.
+    if (!url.startsWith(base) || url.startsWith(`${base}api/service/`)) return fetcher(input, init);
     const headers = new Headers(init?.headers);
     if (!headers.has("authorization")) headers.set("authorization", `Bearer ${token}`);
     return fetcher(input, { ...init, headers });

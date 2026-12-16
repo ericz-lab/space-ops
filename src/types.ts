@@ -69,7 +69,12 @@ export type Snapshot = { version: 1; machine: string; collector?: string; genera
  * Space peer list stopped naming it while a newly named peer could not be read yet, so whether it was
  * renamed or removed is still open; it is not listed meanwhile.
  */
-export type PeerView = { name: string; url?: string; status: "healthy" | "unknown"; error?: string; snapshot: Snapshot | null; receivedAt: string | null; missingSince?: string };
+/**
+ * One peer machine, keyed by the name the Space gives it. How it is read: `via: "counterpart"` (an installed
+ * package) with a service token for its Space `space`, and then no `url` (a token's url is short-lived and the
+ * token is never stored); otherwise `url` is its snapshot url, the Space peer proxy's or an OPS_PEERS entry's.
+ */
+export type PeerView = { name: string; url?: string; via?: "proxy" | "counterpart"; space?: string; status: "healthy" | "unknown"; error?: string; snapshot: Snapshot | null; receivedAt: string | null; missingSince?: string };
 /** Operator policy for one local task: success due within `deadlineMinutes` of its start; `errorThreshold` overrides the global one. */
 export type TaskPolicy = { deadlineMinutes?: number; errorThreshold?: number };
 /**
