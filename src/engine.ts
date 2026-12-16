@@ -72,6 +72,8 @@ export class Engine {
       source("peers", async () => {
         const d = await get("/api/peers"); if (!Array.isArray(d.peers)) throw new Error("Invalid peers response");
         const peers: { name:string; url:string }[] = d.peers.map((p:{name:string})=>({name:p.name,url:`${this.config.api}/api/peers/${encodeURIComponent(p.name)}/apps/space-ops/proxy/api/snapshot`}));
+        // How Space reaches each peer (`http` or a package `connection`; an older Space says nothing): it decides which errors mean asleep.
+        const via = new Map<string,PeerVia>((d.peers as {name:string;via?:unknown}[]).flatMap(p=>p.via==="http"||p.via==="connection"?[[p.name,p.via] as [string,PeerVia]]:[]));
         // Why Space itself cannot reach a peer (its last refresh's error, such as a tunnel with no connector): the likeliest cause when the snapshot read fails too.
         const spaceSays = new Map<string,string>((d.peers as {name:string;error?:unknown}[]).flatMap(p=>typeof p.error==="string"&&p.error?[[p.name,p.error.slice(0,200)] as [string,string]]:[]));
         for (const peer of this.config.peers ?? []) if (!peers.some(p=>p.name===peer.name)) peers.push(peer);
@@ -104,7 +106,7 @@ export class Engine {
             this.store.put("peer",p.name,{name:p.name,url:p.url,status:"healthy",snapshot:snap,receivedAt:new Date().toISOString()} satisfies PeerView);
             observe({id:`peer:${p.name}`,name:p.name,app:"peers",kind:"peer",coverage:"availability",verdict:"pass",code:"peer_ok",detail:"Peer collector is reporting fresh observations"});
           } else {
-            const down = peerDown(spaceSays.get(p.name) ?? failed.get(p.name), prev?.receivedAt ?? null, this.store.get<PeerPolicy>("peerPolicy",p.name), this.store.get<Check>("check",`peer:${p.name}`), now);
+            const down = peerDown(spaceSays.get(p.name) ?? failed.get(p.name), prev?.receivedAt ?? null, this.store.get<PeerPolicy>("peerPolicy",p.name), this.store.get<Check>("check",`peer:${p.name}`), now, via.get(p.name));
             this.store.put("peer",p.name,{name:p.name,url:p.url,status:"unknown",error:down.detail,snapshot:prev?.snapshot??null,receivedAt:prev?.receivedAt??null} satisfies PeerView);
             observe({id:`peer:${p.name}`,name:p.name,app:"peers",kind:"peer",coverage:"availability",verdict:"fail",...down});
           }
@@ -174,20 +176,41 @@ export function peerFailure(reason: string | undefined, receivedAt: string | nul
 }
 /** A peer whose snapshot answered but whose collector has not scanned within its lease, as right after the machine wakes. */
 const SCAN_EXPIRED = "its last scan expired or its clock differs";
-/** Cloudflare has no connector for the peer's tunnel (Space says `tunnel not connected (Cloudflare 1033)`): the machine sleeps, is offline, or its connector stopped. */
+/** How Space reaches a peer, as its peer list says: `http` (a URL, often a Cloudflare tunnel) or a package `connection`. */
+export type PeerVia = "http" | "connection";
+/**
+ * Errors that mean a peer is out of reach the way a sleeping or offline machine is, by the channel they hold for.
+ * `any`: Cloudflare has no connector for the peer's tunnel (Space says `tunnel not connected (Cloudflare 1033)`), whatever
+ * the list says of the channel (an older Space names none). `connection`: the package connection's own words for a peer
+ * that is not there: the request was cut off with the link, the remote end is not connected, or it never answered.
+ * Add a row when Space words a dead channel anew.
+ */
+const ASLEEP: { via: PeerVia | "any"; pattern: RegExp }[] = [
+  { via: "any", pattern: /\btunnel not connected\b|\bCloudflare 1033\b/i },
+  { via: "connection", pattern: /\brequest aborted\b|\bremote Space is offline\b|\bremote response timed out\b|\bconnection is down\b/i },
+];
+/** The reason, when it says the peer is unreachable as an asleep machine is over the channel `via`; otherwise undefined. */
+export function asleepReason(reason: string | undefined, via?: PeerVia): string | undefined {
+  if (!reason) return undefined;
+  const row = ASLEEP.find(r => (r.via === "any" || r.via === via) && r.pattern.test(reason));
+  return !row ? undefined : row.via === "connection" ? `${reason} over the connection` : reason;
+}
+/** Cloudflare has no connector for the peer's tunnel: the machine sleeps, is offline, or its connector stopped. */
 export function tunnelClosed(reason: string | undefined): boolean {
-  return !!reason && /\btunnel not connected\b|\bCloudflare 1033\b/i.test(reason);
+  return asleepReason(reason) !== undefined;
 }
 /**
  * A failed peer check's code, detail and severity. A peer that may sleep (its PeerPolicy) and looks asleep is `info`
  * (code `peer_asleep`, never notified) until its last good snapshot is older than its sleep hours; after that it is a
- * warning again. Asleep: its tunnel has no connector, or, right after that, its collector has not scanned since the
- * machine woke. Any other reason (an error status through an open tunnel such as HTTP 502, a rejected token, no
- * answer) keeps the default severity, as does every peer without the policy.
+ * warning again. Asleep: one of the ASLEEP errors for its channel (a tunnel with no connector; over a connection, an
+ * aborted request, an offline remote or the channel's own timeout), or, right after that, its collector has not
+ * scanned since the machine woke. Any other reason (an error status such as HTTP 502 or 403, a rejected token, this
+ * collector's own read timing out) keeps the default severity, as does every peer without the policy.
  */
-export function peerDown(reason: string | undefined, receivedAt: string | null, policy: PeerPolicy | null, prev: Pick<Check, "code" | "failedAt"> | null, now: number): Pick<Sample, "code" | "detail" | "severity"> {
-  const detail = peerFailure(reason, receivedAt);
-  if (!policy?.maySleep || !(tunnelClosed(reason) || (reason === SCAN_EXPIRED && prev?.code === "peer_asleep"))) return { code: "peer_unavailable", detail };
+export function peerDown(reason: string | undefined, receivedAt: string | null, policy: PeerPolicy | null, prev: Pick<Check, "code" | "failedAt"> | null, now: number, via?: PeerVia): Pick<Sample, "code" | "detail" | "severity"> {
+  const seen = asleepReason(reason, via);
+  const detail = peerFailure(seen ?? reason, receivedAt);
+  if (!policy?.maySleep || !(seen || (reason === SCAN_EXPIRED && prev?.code === "peer_asleep"))) return { code: "peer_unavailable", detail };
   const hours = policy.sleepHours ?? SLEEP_HOURS;
   // Down since the last good snapshot; a peer never read yet, since this failure began.
   const since = Date.parse(receivedAt ?? prev?.failedAt ?? "");
