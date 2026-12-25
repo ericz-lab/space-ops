@@ -14,6 +14,9 @@
      and keeps its own rules in layer app; the space's version goes into layer space, added here at runtime so the bundler leaves the
      path alone (a 404 on an older ai-space or on the app's own port is ignored). -->
 <script>(function(){var s=document.createElement("style");s.textContent='@layer kit, space, app;@import url("/_space/ui.css") layer(space);';document.head.appendChild(s)})()</script>
+<!-- Inside Space the system bar stands over the page: the header marked data-space-bar folds away, and the
+     controls in it marked data-space-item move into that bar (docs/app-spec.md#the-system-bar in ai-space). -->
+<script>if (self !== top && /^space-bar /.test(name)) document.write('<script src="/_space/bar.js"><\/script>');</script>
 <link rel="stylesheet" href="./style.css">
 <script type="module" src="./app.ts"></script>
 </head>

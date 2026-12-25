@@ -429,4 +429,8 @@ dialog.ops-dlg.inspector { margin:12px 12px 12px auto;width:min(100% - 24px, 480
 .sp-side-close,.sp-aside-close,.sp-only-mid { display:none }
 @media (max-width:1199px) { .sp-only-mid { display:inline-flex } .sp-aside-close { display:inline-grid } }
 @media (max-width:959px) { .sp-only-mid { display:none } .sp-side-close { display:inline-grid } }
+
+/* Under the system bar the brand and the heading are folded: no gap is left where they stood. */
+:root[data-bar="space"] .sp-brand { padding-block:0 }
+:root[data-bar="space"] .sp-center > :is(.sp-head, .sp-mbar) { position:absolute }
 }

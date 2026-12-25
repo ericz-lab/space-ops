@@ -90,7 +90,7 @@ function render(){
   const body=!data?`${head(t(page as Key),pageSub())}${offline?banner():""}<section class="sp-tile"><div class="sp-state"><span class="ico">${icon("refresh")}</span><h2>${t("noData")}</h2></div></section>`
     :page==="overview"?overview():page==="room"?roomPage():page==="checks"?checksPage():page==="inspections"?inspectionPage():page==="incidents"?incidentPage():page==="reports"?reportsPage():settingsPage();
   root.innerHTML=`<div class="sp-app">${side(open.length,open.filter(i=>i.status==="open").length)}<div class="sp-work ${aside?"has-aside":""}"><main class="sp-center" id="main">
-<div class="sp-mbar"><button type="button" class="sp-icon-btn" data-nav-open aria-label="${t("mobileMenu")}">${icon("menu")}</button><strong>${t(page as Key)}</strong>${aside?`<button type="button" class="sp-icon-btn" data-aside-open aria-label="${t("incidents")}">${icon("bell")}</button>`:""}</div>
+<div class="sp-mbar" data-space-bar><button type="button" class="sp-icon-btn" data-nav-open data-space-item aria-label="${t("mobileMenu")}">${icon("menu")}</button><strong>${t(page as Key)}</strong>${aside?`<button type="button" class="sp-icon-btn" data-aside-open data-space-item aria-label="${t("incidents")}">${icon("bell")}</button>`:""}</div>
 ${body}<p class="foot app-foot">Space Ops · ${esc(data?.local.machine??"")} · ${esc(Intl.DateTimeFormat().resolvedOptions().timeZone)}</p></main>${aside?asidePanel(aside,open):""}</div></div>`;
   if(!aside)document.body.classList.remove("sp-open-aside");
   if(!document.body.classList.contains("sp-open-nav")&&!document.body.classList.contains("sp-open-aside"))document.body.classList.remove("sp-sheet-open");
@@ -144,13 +144,13 @@ function side(active:number,unacked:number){
   const count=(p:string)=>{const n=counts[p]??0,cls=p==="incidents"?` pill${unacked?" bad-pill":""}`:"",title=p==="incidents"&&unacked?` title="${esc(tn("unacked",unacked))}"`:"";return `<span class="sp-nc${cls}"${title}>${numHtml(`v:${p}`,n)}</span>`;};
   const machineRows=`<li><button type="button" class="sp-nitem" data-machine="all" aria-pressed="${machine==="all"}">${navIcon("layers")}<span class="nl">${t("allMachines")}</span></button></li>`+machines.map(m=>`<li><button type="button" class="sp-nitem" data-machine="${esc(m.name)}" aria-pressed="${machine===m.name}"${m.why?` title="${esc(m.why)}"`:""}><span class="mdot ${m.state}${machineBusy(m.name,m.local)?" busy":""}" role="img" aria-label="${esc(m.word)}"><i></i></span><span class="nl mname"><span class="nm">${esc(m.name)}</span>${m.local?`<span class="mtag">${t("local")}</span>`:""}</span>${m.state==="on"?"":`<span class="sp-nc ${m.state}">${esc(m.word)}</span>`}</button></li>`).join("");
   return `<nav class="sp-tile sp-side" aria-label="Space Ops">
-<div class="sp-brand"><img class="brand-logo" src="/icon.png" alt=""><div class="sp-brand-txt"><strong>Space Ops</strong><span class="sp-brand-sub"><span class="live"><span class="sp-dot ${live?"ok":offline?"bad":"warn"}"></span>${t(live?"live":"disconnected")}</span></span></div><button type="button" class="sp-icon-btn sp-side-close" data-drawer-close aria-label="${t("closeNav")}">${icon("close")}</button></div>
+<div class="sp-brand"><img class="brand-logo" data-space-bar src="/icon.png" alt=""><div class="sp-brand-txt" data-space-bar><strong>Space Ops</strong><span class="sp-brand-sub"><span class="live"><span class="sp-dot ${live?"ok":offline?"bad":"warn"}"></span>${t(live?"live":"disconnected")}</span></span></div><button type="button" class="sp-icon-btn sp-side-close" data-drawer-close aria-label="${t("closeNav")}">${icon("close")}</button></div>
 <div class="sp-search" role="search">${icon("search")}<input id="q" type="search" value="${esc(query)}" placeholder="${t("search")}" aria-label="${t("search")}" autocomplete="off"><span class="sp-kbd" aria-hidden="true">/</span></div>
 <div class="sp-side-scroll"><div class="nav-ind snap" aria-hidden="true"></div>
 ${group("machines",t("machines"),machineRows)}
 ${group("views",t("navView"),PAGES.map(p=>`<li><button type="button" class="sp-nitem" data-page="${p}" ${page===p?'aria-current="page"':""}>${navIcon(p)}<span class="nl">${t(p)}</span>${count(p)}</button></li>`).join(""))}
 </div>
-<div class="sp-side-foot"><div class="sp-seg sm" role="group" aria-label="${t("language")}"><button type="button" data-lang="zh" lang="zh" aria-pressed="${lang==="zh"}">中</button><button type="button" data-lang="en" lang="en" aria-pressed="${lang==="en"}">EN</button></div>
+<div class="sp-side-foot" data-space-bar><div class="sp-seg sm" role="group" aria-label="${t("language")}"><button type="button" data-lang="zh" lang="zh" aria-pressed="${lang==="zh"}">中</button><button type="button" data-lang="en" lang="en" aria-pressed="${lang==="en"}">EN</button></div>
 <button type="button" class="sp-icon-btn" id="theme-cycle" title="${esc(t("themeCycle").replace("{m}",t(mode as Key)))}" aria-label="${esc(t("themeCycle").replace("{m}",t(mode as Key)))}">${icon(mode==="light"?"sun":mode==="dark"?"moon":"auto")}</button></div>
 </nav>`;
 }
@@ -191,8 +191,8 @@ function watchSide(){
 }
 function banner(){return `<div class="sp-banner warn" role="alert">${icon("warn")}<span class="grow">${t("loadFailed")}</span></div>`;}
 /** The main action of every view: run checks now (the screen's one ink button), then the quiet ones. */
-function actions(aside=false){const busy=!!data?.busy;return `${aside?`<button type="button" class="sp-btn sp-only-mid" data-aside-open>${icon("bell")}<span>${t("incidents")}</span></button>`:""}${diagnoseButton("sp-btn")}<button type="button" class="sp-btn" id="new">${icon("plus")}<span>${t("newCheck")}</span></button><button type="button" class="sp-btn-ink" id="scan" ${busy?"disabled":""}>${icon("refresh",busy?"spin":"")}<span>${t(busy?"scanning":"scan")}</span></button>`;}
-function head(title:string,sub:string,acts=actions()){return `<header class="sp-head"><div class="head-title"><h1>${esc(title)}</h1><p class="sp-head-sub">${esc(sub)}</p></div>${acts?`<div class="sp-head-actions">${acts}</div>`:""}</header>`;}
+function actions(aside=false){const busy=!!data?.busy;return `${aside?`<button type="button" class="sp-btn sp-only-mid" data-aside-open data-space-item>${icon("bell")}<span>${t("incidents")}</span></button>`:""}${diagnoseButton("sp-btn")}<button type="button" class="sp-btn" id="new" data-space-item>${icon("plus")}<span>${t("newCheck")}</span></button><button type="button" class="sp-btn-ink" id="scan" data-space-item="main" ${busy?"disabled":""}>${icon("refresh",busy?"spin":"")}<span>${t(busy?"scanning":"scan")}</span></button>`;}
+function head(title:string,sub:string,acts=actions()){return `<header class="sp-head" data-space-bar><div class="head-title"><h1 data-space-item>${esc(title)}</h1><p class="sp-head-sub" data-space-item>${esc(sub)}</p></div>${acts?`<div class="sp-head-actions">${acts}</div>`:""}</header>`;}
 function tileHead(title:string,extra=""){return `<div class="tile-h"><h2 class="sp-tt"><span class="sp-sq" aria-hidden="true"></span>${title}</h2>${extra}</div>`;}
 const viewAll=(view:string)=>`<button type="button" class="sp-btn ghost sm" data-goto="${view}">${t("viewAll")}${icon("chevron")}</button>`;
 /** A heading on the canvas that opens a level of the overview: a title and one muted line. */
@@ -316,7 +316,7 @@ function incidentPage(){
 <section class="sp-tile list-tile">${is.length?`<ul class="sp-rows">${is.map(incidentRow).join("")}</ul>`:empty(t("emptyIncidents"),"shield",t("attentionNote"))}</section>`;
 }
 /** The one-click diagnosis: disabled while one runs, so a second click cannot start a second run. */
-function diagnoseButton(cls:string){const run=diagnosing(),ready=!!data?.diagnosisReady;return `<button type="button" class="${cls}" data-diagnose ${run||!ready?"disabled":""} title="${ready?`${t("diagnoseScope")} ${machine==="all"?t("allMachines"):machine}`:t("diagnoseUnavailable")}">${icon(run?"refresh":"spark",run?"spin":"")}<span>${t(run?"diagnosing":"diagnose")}</span></button>`;}
+function diagnoseButton(cls:string){const run=diagnosing(),ready=!!data?.diagnosisReady;return `<button type="button" class="${cls}" data-diagnose data-space-item ${run||!ready?"disabled":""} title="${ready?`${t("diagnoseScope")} ${machine==="all"?t("allMachines"):machine}`:t("diagnoseUnavailable")}">${icon(run?"refresh":"spark",run?"spin":"")}<span>${t(run?"diagnosing":"diagnose")}</span></button>`;}
 function reportBadge(r:ReportItem){return r.status==="done"?badge(r.verdict==="ok"?"healthy":r.verdict==="issues"?"failing":"unknown",t(`vd_${r.verdict??"incomplete"}` as Key)):badge(r.status,t(`rp_${r.status}` as Key));}
 function reportsPage(){
   const all=data!.reports??[];
@@ -353,7 +353,7 @@ function settingsPage(){
 <section class="sp-tile pad">${tileHead(t("scanGroup"))}<ul class="sp-rows">${setRow(t("scanMinutes"),`<select class="sp-select auto" name="scanMinutes" aria-label="${t("scanMinutes")}">${choices.map(n=>`<option value="${n}" ${s.scanMinutes===n?"selected":""}>${tn(n===1?"minuteN":"minutesN",n)}</option>`).join("")}</select>`,"","li")}${setRow(t("nextScan"),`<span class="value">${data!.scan?.nextAt?esc(until(data!.scan.nextAt)):"—"}</span>`,"","li")}</ul><p class="foot">${t("scanHint")}</p></section>
 <section class="sp-tile pad">${tileHead(t("detection"))}<ul class="sp-rows">${([["failAfter",1,20],["recoverAfter",1,20],["taskErrorThreshold",1,20],["diskPercent",50,99],["memoryPercent",50,99],["cpuPercent",50,99]] as const).map(([k,min,max])=>setRow(t(k),stepper(k,s[k],min,max),"","li")).join("")}</ul><p class="foot">${t("detectionHint")}</p></section>
 <section class="sp-tile pad">${tileHead(t("notifications"))}<ul class="sp-rows">${setRow(t("notifyDesc"),`<label class="sp-switch"><span class="sp-sr">${t("notifications")}</span><input type="checkbox" name="notifications" ${s.notifications?"checked":""} ${!data!.notificationReady?"disabled":""}><span class="sp-track"></span></label>`,t(data!.notificationReady?"notificationHint":"notifyUnavailable"),"li")}${setRow(`${t("notifyPending")} / ${t("notifyFailed")}`,`<span class="value">${data!.notificationQueue.pending} / ${data!.notificationQueue.failed??0}</span>`,"","li")}</ul></section>
-<section class="sp-tile pad">${tileHead(t("appearance"))}<ul class="sp-rows">${setRow(t("theme"),`<span class="sp-seg sm in-tile" role="group" aria-label="${t("theme")}">${["system","light","dark"].map(v=>`<button type="button" data-theme-choice="${v}" aria-pressed="${mode===v}">${t(v as Key)}</button>`).join("")}</span>`,"","li")}${setRow(t("language"),`<select class="sp-select auto" id="locale" aria-label="${t("language")}"><option value="zh" ${lang==="zh"?"selected":""}>简体中文</option><option value="en" ${lang==="en"?"selected":""}>English</option></select>`,"","li")}</ul><p class="foot">${t("retention")}</p></section>
+<section class="sp-tile pad"><div data-space-bar>${tileHead(t("appearance"))}<ul class="sp-rows">${setRow(t("theme"),`<span class="sp-seg sm in-tile" role="group" aria-label="${t("theme")}">${["system","light","dark"].map(v=>`<button type="button" data-theme-choice="${v}" aria-pressed="${mode===v}">${t(v as Key)}</button>`).join("")}</span>`,"","li")}${setRow(t("language"),`<select class="sp-select auto" id="locale" aria-label="${t("language")}"><option value="zh" ${lang==="zh"?"selected":""}>简体中文</option><option value="en" ${lang==="en"?"selected":""}>English</option></select>`,"","li")}</ul></div><p class="foot">${t("retention")}</p></section>
 <div class="form-actions"><button class="sp-btn-ink" type="submit">${t("saveSettings")}</button></div></form>`;
 }
 
@@ -437,7 +437,7 @@ async function showScan(at:string,host:string){
 async function act(fn:()=>Promise<void>){try{await fn();}catch(e){toast((e as Error).message||t("error"),true);}}
 
 // ---------------------------------------------------------------- wiring
-function setTheme(mode:string){const d=document.documentElement;d.dataset.mode=mode;try{if(mode==="system")localStorage.removeItem("ops-theme");else localStorage.setItem("ops-theme",mode);}catch{/* the choice lasts for this page only */}if(mode==="light"||mode==="dark")d.dataset.theme=mode;else delete d.dataset.theme;themeColor();}
+function setTheme(mode:string,keep=true){const d=document.documentElement;d.dataset.mode=mode;if(keep)try{if(mode==="system")localStorage.removeItem("ops-theme");else localStorage.setItem("ops-theme",mode);}catch{/* the choice lasts for this page only */}if(mode==="light"||mode==="dark")d.dataset.theme=mode;else delete d.dataset.theme;themeColor();}
 function themeColor(){const m=document.documentElement.dataset.mode,dark=m==="dark"||(m!=="light"&&matchMedia("(prefers-color-scheme: dark)").matches);document.querySelector('meta[name="theme-color"]')?.setAttribute("content",dark?"#121212":"#f3f3f3");}
 function bind(){
   bindRoom(root,name=>{numsStill=true;machine=name;navigate("overview");});
@@ -474,6 +474,12 @@ function bind(){
   const panel=root.querySelector<HTMLElement>("[data-incident-panel]");
   if(panel){const i=incidents().find(x=>keyOf(x.id,x.machine)===panel.dataset.incidentPanel);if(i)bindIncidentForm(panel,i,load);}
 }
+// In the system bar the panel's language and theme hold, and change while the page is open; they are not saved.
+addEventListener("space-bar", (e) => {
+  const panel = (e as CustomEvent<{ lang: "zh" | "en"; theme: "light" | "dark" }>).detail;
+  setTheme(panel.theme,false);
+  if(panel.lang!==lang){setLang(panel.lang,false);render();}
+});
 themeColor();matchMedia("(prefers-color-scheme: dark)").addEventListener("change",themeColor);
 window.addEventListener("hashchange",()=>{const p=location.hash.slice(1)||"overview";if(p!==page){page=p;filter="all";render();}});
 render();void load();setInterval(()=>void load(),15000);

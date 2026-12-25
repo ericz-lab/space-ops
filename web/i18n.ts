@@ -32,7 +32,7 @@ const zh: Record<keyof typeof en,string> = {
 export type Key=keyof typeof en;
 /** Resolved before first paint by the page head: the stored choice (ops-language), else the browser language. */
 export let lang: "en"|"zh" = document.documentElement.lang.startsWith("zh") ? "zh" : "en";
-export function setLang(value:string){lang=value==="zh"?"zh":"en";try{localStorage.setItem("ops-language",lang);}catch{/* the choice lasts for this page only */}document.documentElement.lang=lang==="zh"?"zh-CN":"en";}
+export function setLang(value:string,keep=true){lang=value==="zh"?"zh":"en";if(keep)try{localStorage.setItem("ops-language",lang);}catch{/* the choice lasts for this page only */}document.documentElement.lang=lang==="zh"?"zh-CN":"en";}
 export const t=(key:Key)=>lang==="zh"?zh[key]:en[key];
 export const tn=(key:Key,n:number)=>t(key).replace("{n}",String(n));
 export function ago(value:string|null|undefined){if(!value)return t("never");const s=Math.max(0,(Date.now()-Date.parse(value))/1000);const [n,u]=s<60?[Math.floor(s),t("seconds")]:s<3600?[Math.floor(s/60),t("minutes")]:s<86400?[Math.floor(s/3600),t("hours")]:[Math.floor(s/86400),t("days")];return lang==="zh"?`${n}${u}前`:`${n}${u} ago`;}
