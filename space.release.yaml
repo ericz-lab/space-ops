@@ -6,7 +6,7 @@
 
 spec: 2
 name: space-ops
-version: 0.2.2
+version: 0.2.3
 title: Space Ops
 description: Monitor services, tasks and data with reusable checks, incident evidence and peer visibility.
 icon: icon.png
